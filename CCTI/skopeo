@@ -1,0 +1,253 @@
+@Library('ci-shared-library@master') _
+
+SLAVE_LIST = []
+STAGE_RESULTS = []
+JOB_TIMEOUTS = 240
+PKG_NAME = "skopeo"
+PKG_NVR = ""
+
+NVR = umb.getPackageNVR()
+AGENT_LABEL = utils.setAgentLabel(NVR)
+TEST_BRANCH = 'rhel-' + AGENT_LABEL
+TIME_STR = utils.getTimeString()
+
+
+pipeline {
+    parameters {
+        string(name: 'MULTIARCH_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/ci/multiarch.git',
+               description: 'The git repository of multiarch testing')
+
+        choice(name: 'CGROUP_FILTER', choices: ['all', 'cgroupv1', 'cgroupv2'], description: 'Run on specific cgroup platform')
+        string(name: 'RPM_PATH',
+               defaultValue: '/tmp/rpms',
+               description: 'The path of downloading RPM packages')
+        string(name: 'TEST_ARCH',
+               defaultValue: 'x86_64',
+               description: 'The architecture of test host')
+        string(name: 'TEST_PKG_NAME',
+               defaultValue: 'skopeo',
+               description: 'The test component name')
+        string(name: 'TIMEOUTS',
+               defaultValue: '240',
+               description: 'The value of timeout')
+        string(name: 'QE_CONTACTS',
+               defaultValue: 'foo@bar.com',
+               description: 'QE contacts')
+        string(name: 'BATS_OPTS',
+               defaultValue: '--report-formatter junit',
+               description: 'The option of bats command')
+        string(name: 'TEST_LOG_PATH',
+               defaultValue: '/tmp',
+               description: 'The test log path of bats output')
+        string(name: 'TEST_LOG_NAME',
+               defaultValue: 'report.xml',
+               description: 'The bats will use this name with --report-formatter option enabled by default')
+        booleanParam(name: 'CVE_ENABLE',
+               defaultValue: true,
+               description: 'Enable CVE test')
+        string(name: 'USER_MODE',
+               defaultValue: 'rootful',
+               description: 'User mode')
+        booleanParam(name: 'INSTALL_CNT_RPMS',
+               defaultValue: true,
+               description: 'Need to install container RPM packages')
+        string(name: 'MULTIARCH_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/ci/multiarch.git',
+               description: 'The git repository of multiarch testing')
+        string(name: 'TEST_HOME',
+               defaultValue: '/home/test',
+               description: 'The home path of test')
+        booleanParam(name: 'TEST_UPLOAD_TEST_RESULTS_TO_RP5',
+               defaultValue: true,
+               description: 'upload test results to report portal')
+        string(name: 'TEST_RESULTS_DIR_NAME',
+               defaultValue: 'skopeo_systemtests',
+               description: 'create $TEST_RESULTS_DIR_NAME directory then copy /tmp/report.xml into it and compress it as $TEST_RESULTS_DIR_NAME.zip automitically')
+    }
+    environment {
+       RUNC_PATH = "${params.TEST_HOME}/runc-stable"
+       ARCH = "${params.TEST_ARCH}"
+       PKG_NAME = "${params.TEST_PKG_NAME}"
+       TEST_LOG = "${params.TEST_LOG_PATH}/${params.TEST_LOG_NAME}"
+       SLAVE_NAME_PREFIX = ""
+       JOB_TIMEOUTS = "${params.TIMEOUTS}".toInteger()
+       BATS_OPTS = "-t --output ${params.TEST_LOG_PATH} ${params.BATS_OPTS}"
+       QE_CONTACTS = "${params.QE_CONTACTS}"
+       ROOT_USER = "rootful"
+       ROOTLESS_USER = "rootless"
+    }
+    agent { label 'agent-label-generator-skopeo' }
+    stages {
+        stage('Prepare work') {
+            steps {
+                script {
+                    git branch: 'master', url: params.MULTIARCH_REPO
+                }
+            }
+        }
+        stage('Request VM from Beaker and Add Slave to Jenkins') {
+            parallel {
+                stage('Provision VM with cgroupv1 Enabled') {
+                    steps {
+                        script {
+                            SLAVE_NAME_PREFIX = 'RHEL-' + AGENT_LABEL + '-' + ARCH + '-' + TIME_STR
+                            slave_cgroupv1 = SLAVE_NAME_PREFIX + '-cgroupv1'
+                            operate_slave.getSlave(slave_cgroupv1, TIME_STR, NVR, ARCH,'cgroupv1')
+                            SLAVE_LIST.add(slave_cgroupv1)
+                        }
+                    }
+                }
+                stage('Provision VM with cgroupv2 Enabled') {
+                    steps {
+                        script {
+                            SLAVE_NAME_PREFIX = 'RHEL-' + AGENT_LABEL + '-' + ARCH + '-' + TIME_STR
+                            slave_cgroupv2 = SLAVE_NAME_PREFIX + '-cgroupv2'
+                            operate_slave.getSlave(slave_cgroupv2, TIME_STR, NVR, ARCH, 'cgroupv2')
+                            SLAVE_LIST.add(slave_cgroupv2)
+                        }
+                    }
+                }
+            }
+        }
+        stage('Skopeo Sanity Tests') {
+            matrix {
+                agent {
+                    label "${SLAVE_NAME_PREFIX}-${CGROUP}"
+                }
+                when { anyOf {
+                    expression { params.CGROUP_FILTER == 'all' }
+                    expression { params.CGROUP_FILTER == env.CGROUP }
+                } }
+                axes {
+                    axis {
+                        name 'CGROUP'
+                        values 'cgroupv1', 'cgroupv2'
+                    }
+                }
+                stages {
+                    stage('Setting up Test Environment and Running tests') {
+                        stages {
+                            stage('Preparation of Test Environment for Testing') {
+                                steps {
+                                    sh 'printenv | sort'
+                                    sh 'grep cgroup /proc/mounts'
+                                    echo "skopeo test branch: ${TEST_BRANCH}"
+                                    script {
+                                        if(params.INSTALL_CNT_RPMS) {
+                                            utils.installPackagesForRHEL9(NVR, params.RPM_PATH, ARCH,false)
+                                        } else {
+                                            println 'Skip container packages installation.'
+                                        }
+                                        PKG_NVR = utils.getInstalledPackageNVR(PKG_NAME)
+                                    }
+                                }
+                            }
+                            stage('System Tests with Rootless Mode') {
+                                steps {
+                                    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                                def case_dir = "/usr/share/skopeo/test/system"
+                                                //git branch: "master", url: "${params.MULTIARCH_REPO}"
+                                                //sh "sudo python3 skip_case_skopeo.py ${test_arch} ${case_dir} ${nvr}"
+                                                sh """
+                                                export SKOPEO_BINARY=`which skopeo`
+                                                bats -t --output /tmp --report-formatter junit ${case_dir}
+                                                """
+                                        }
+                                    }
+                                }
+                            }
+                            stage('Upload Test Results with Rootless into Report Portal') {
+                                steps {
+                                    catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS'){
+                                        script {
+                                            if(!params.TEST_UPLOAD_TEST_RESULTS_TO_RP5) {
+                                                println 'Skip uploading test results into report portal.'
+                                            } else {
+                                                // The failure of uploading resutls has no effect on the whole of tests
+                                                attr_map = ["nvr":"${PKG_NVR}","version":"rhel${AGENT_LABEL}","arch":"${env.ARCH}","user_mode":"${env.ROOTLESS_USER}","cgroup_type":"${CGROUP}"]
+                                                utils.uploadTestResultsToRP5(params.TEST_RESULTS_DIR_NAME, TEST_LOG, attr_map)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            stage('System Tests with Rootfull Mode') {
+                                steps {
+                                    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                                def case_dir = "/usr/share/skopeo/test/system"
+                                                //git branch: "master", url: "${params.MULTIARCH_REPO}"
+                                                //sh "sudo python3 skip_case_skopeo.py ${test_arch} ${case_dir} ${nvr}"
+                                                sh """ 
+                                                export SKOPEO_BINARY=`which skopeo`
+                                                sudo bats -t --output /tmp --report-formatter junit ${case_dir}
+                                                """
+                                        }
+                                    }
+                                }
+                            }
+                            stage('Upload Test Results with Rootfull into Report Portal') {
+                                steps {
+                                    catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS') {
+                                        script {
+                                            if(!params.TEST_UPLOAD_TEST_RESULTS_TO_RP5) {
+                                                println 'Skip uploading test results into report portal.'
+                                            } else {
+                                                // The failure of uploading resutls has no effect on the whole of tests
+                                                attr_map = ["nvr":"${PKG_NVR}","version":"rhel${AGENT_LABEL}","arch":"${env.ARCH}","user_mode":"${env.ROOT_USER}","cgroup_type":"${CGROUP}"]
+                                                utils.uploadTestResultsToRP5(params.TEST_RESULTS_DIR_NAME, TEST_LOG, attr_map)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                        }
+                        post {
+                            success {
+                                //return the vm to beaker
+                                script {
+                                    sh "sudo return2beaker.sh"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            script {
+                // send test result email
+                //println 'STAGE_RESULTS: ' + STAGE_RESULTS
+                //if(!STAGE_RESULTS.isEmpty() && STAGE_RESULTS.findAll {it > 0}) {
+                //    currentBuild.result = 'FAILURE'
+                //} else {
+                //    currentBuild.result = 'SUCCESS'
+                //}
+                utils.sendTestReportEmails(
+                    PKG_NAME,
+                    PKG_NVR,
+                    '',
+                    '',
+                    QE_CONTACTS
+                )
+            }
+        }
+        cleanup {
+            script {
+                // clean up workspace and installed packages
+                utils.tearDown()
+                println 'Slave list: ' + SLAVE_LIST
+                operate_slave.removeSlave(SLAVE_LIST)
+            }
+        }
+    }
+    options {
+        timestamps()
+        timeout(time: JOB_TIMEOUTS, unit: 'MINUTES')
+    }
+}

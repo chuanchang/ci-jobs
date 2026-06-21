@@ -1,0 +1,153 @@
+try {
+    @Library('ci-shared-library@master') _
+} catch (Exception e) {
+    echo "Warning: ci-shared-library not found, proceeding without it: ${e.message}"
+}
+
+package_name = 'crun'
+test_arch = 'x86_64'
+package_nvr = ""
+slave_name_prefix = ""
+slave_list = []
+job_timeout = 240
+qe_contacts = 'foo@bar.com'
+// Store tests return value for every stage
+stage_results = []
+
+nvr = umb.getPackageNVR()
+agent_label = utils.setAgentLabel(nvr)
+crun_stable_branch = 'rhel-' + agent_label
+time_str = utils.getTimeString()
+
+
+pipeline {
+    parameters {
+        string(name: 'CGROUP_VERSION',
+               defaultValue: 'cgroupv2',
+               description: 'Run on specific cgroup platform')
+        string(name: 'CRUN_TEST_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/crun-stable.git',
+               description: 'The git repository of crun testing')
+        string(name: 'MULTIARCH_REPO',
+               defaultValue: 'https://forbar.com/atomic-qe/ci/multiarch.git',
+               description: 'The git repository of multiarch testing')
+        string(name: 'TEST_HOME',
+               defaultValue: '/home/test',
+               description: 'The home path of test')
+    }
+    environment {
+       CRUN_PATH = "${params.TEST_HOME}/crun-stable"
+    }
+    agent { label 'agent-label-generator-crun' }
+    stages {
+        stage('Prepare work') {
+            steps {
+                script {
+                    git branch: 'master', url: params.MULTIARCH_REPO
+                }
+            }
+        }
+        stage('Provision VM with cgroupv2 Enabled') {
+            steps {
+                script {
+                    slave_name_prefix = 'RHEL-' + agent_label + '-' + test_arch + '-' + time_str
+                    slave_cgroupv2 = slave_name_prefix + '-cgroupv2'
+                    operate_slave.getSlave(slave_cgroupv2,time_str,nvr,test_arch,'cgroupv2')
+                    slave_list.add(slave_cgroupv2)
+                    }
+            }
+        }
+        stage('Crun Sanity Tests') {
+            agent {
+                label "${slave_name_prefix}-${params.CGROUP_VERSION}"
+            }
+            stages {
+                stage('Setting up Test Environment and Running tests') {
+                    stages {
+                        stage('Preparation of Test Environment for Testing') {
+                            steps {
+                                sh 'printenv | sort'
+                                sh 'grep cgroup /proc/mounts'
+                                echo "crun test branch: ${crun_stable_branch}"
+                                script {
+                                    utils.installPackagesForRHEL9(nvr,'/tmp/rpms',test_arch)
+                                    package_nvr = utils.getInstalledPackageNVR(package_name)
+                                    dir("${CRUN_PATH}") {
+                                        git branch: "${crun_stable_branch}", url: "${params.CRUN_TEST_REPO}"
+                                    }
+                                }
+                            }
+                        }
+                        stage('Integration Tests with Rootless Mode') {
+                            steps {
+                                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                    script {
+                                        dir("${CRUN_PATH}") {
+                                            status = utils.crunStableTest()
+                                            stage_results.add(status)
+                                            sh "exit ${status}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        stage('Integration Tests with Rootfull Mode') {
+                            steps {
+                                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                    script {
+                                        dir("${CRUN_PATH}") {
+                                            status = utils.crunStableTest('rootful')
+                                            stage_results.add(status)
+                                            sh "exit ${status}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    post {
+                        success {
+                            //return the vm to beaker
+                            script {
+                                sh "sudo return2beaker.sh"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            script {
+                // send test result email
+                println 'stage_results: ' + stage_results
+                if(!stage_results.isEmpty() && stage_results.findAll {it > 0}) {
+                    currentBuild.result = 'FAILURE'
+                } else {
+                    currentBuild.result = 'SUCCESS'
+                }
+
+                utils.sendTestReportEmails(
+                    package_name,
+                    package_nvr,
+                    '',
+                    '',
+                    qe_contacts
+                )
+            }
+        }
+        cleanup {
+            script {
+                // clean up workspace and installed packages
+                utils.tearDown()
+                println 'slave_list: ' + slave_list
+                operate_slave.removeSlave(slave_list)
+            }
+        }
+    }
+    options {
+        timestamps()
+        timeout(time: job_timeout, unit: 'MINUTES')
+    }
+}

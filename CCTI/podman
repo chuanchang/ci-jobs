@@ -1,0 +1,243 @@
+@Library('ci-shared-library@master') _
+
+package_name = 'podman'
+ARCH = "x86_64"
+PKG_NVR = ""
+slave_name_prefix = ""
+slave_list = []
+job_timeout = 240
+qe_contacts = 'foo@bar.com'
+// Store tests return value for every stage
+stage_results = []
+
+NVR = umb.getPackageNVR()
+AGENT_LABEL = utils.setAgentLabel(NVR)
+time_str = utils.getTimeString()
+git_stream = "rhel-" + AGENT_LABEL
+
+
+pipeline {
+    parameters {
+        choice(name: 'CGROUP_FILTER', choices: ['all', 'cgroupv1', 'cgroupv2'], description: 'Run on specific cgroup platform')
+        string(name: 'PODMAN_TEST_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/podman.git',
+               description: 'The git repository of podman testing')
+        string(name: 'CVE_TEST_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/cve-test.git',
+               description: 'The git repository of cve testing')
+        string(name: 'MULTIARCH_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/ci/multiarch.git',
+               description: 'The git repository of multiarch testing')
+        booleanParam(name: 'TEST_UPLOAD_TEST_RESULTS_TO_RP5',
+               defaultValue: true,
+               description: 'upload test results to report portal')
+    }
+    agent { label 'agent-label-generator-podman' }
+    stages {
+        stage('Prepare work') {
+            steps {
+                script {
+                    git branch: 'master', url: params.MULTIARCH_REPO
+                }
+            }
+        }
+        stage('Request VM from Beaker and Add Slave to Jenkins') {
+            parallel {
+                stage('Provision VM with cgroupv1 Enabled') {
+                    steps {
+                        script {
+                            if(params.CGROUP_FILTER == 'cgroupv2') {
+                                println 'Skip provision cgroupv1 slave'
+                            } else {
+                                slave_name_prefix = 'RHEL-' + AGENT_LABEL + '-' + ARCH + '-' + time_str
+                                slave_cgroupv1 = slave_name_prefix + '-cgroupv1'
+                                operate_slave.getSlave(slave_cgroupv1,time_str,NVR,ARCH,'cgroupv1')
+                                slave_list.add(slave_cgroupv1)
+                            }
+                        }
+                    }
+                }
+                stage('Provision VM with cgroupv2 Enabled') {
+                    steps {
+                        script {
+                            if(params.CGROUP_FILTER == 'cgroupv1') {
+                                println 'Skip provision cgroupv2 slave'
+                            } else {
+                                slave_name_prefix = 'RHEL-' + AGENT_LABEL + '-' + ARCH + '-' + time_str
+                                slave_cgroupv2 = slave_name_prefix + '-cgroupv2'
+                                operate_slave.getSlave(slave_cgroupv2,time_str,NVR,ARCH,'cgroupv2')
+                                slave_list.add(slave_cgroupv2)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stage("Run Tests") {
+            matrix {
+                agent {
+                    label "${slave_name_prefix}-${CGROUP}"
+                }
+                when { anyOf {
+                    expression { params.CGROUP_FILTER == 'all' }
+                    expression { params.CGROUP_FILTER == env.CGROUP }
+                } }
+                axes {
+                    axis {
+                        name 'CGROUP'
+                        values 'cgroupv1', 'cgroupv2'
+                    }
+                }
+                stages {
+                    stage('Setting up Test Environment and Running tests') {
+                        stages {
+                            stage('Preparation of Test Environment for Testing') {
+                                steps {
+                                    sh 'printenv | sort'
+                                    sh 'grep cgroup /proc/mounts'
+                                    script {
+                                        utils.installPackagesForRHEL9(NVR,'/tmp/rpms',ARCH)
+                                        PKG_NVR = utils.getInstalledPackageNVR(package_name)
+                                    }
+                                }
+                            }
+                            stage('Run System Tests in rootless') {
+                                steps {
+                                    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                            git branch: "${git_stream}", url: "${params.PODMAN_TEST_REPO}"
+                                            sh """
+                                                QUADLET=/usr/libexec/podman/quadlet bats -t --output /tmp --report-formatter junit test/system
+                                            """
+                                        }
+                                    }
+                                }
+                            }
+                            stage('Upload System Test Results of rootless mode into Report Portal') {
+                                steps {
+                                    catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS'){
+                                        script {
+                                            if(!params.TEST_UPLOAD_TEST_RESULTS_TO_RP5) {
+                                                println 'Skip uploading test results into report portal.'
+                                            } else {
+                                                // The failure of uploading resutls is not effect on the whole of tests
+                                                attr_map = ["nvr":"${PKG_NVR}","version":"rhel${AGENT_LABEL}","arch":"${ARCH}","cgroup_type":"${CGROUP}", "user_mod":"rootless"]
+                                                utils.uploadTestResultsToRP5("podman_local_systemtest", "/tmp/report.xml", attr_map)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            stage("Run System Tests in rootlful") {
+                                steps {
+				    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                            git branch: "${git_stream}", url: "${params.PODMAN_TEST_REPO}"
+                                            sh """
+                                                sudo -- sh -c "export QUADLET=/usr/libexec/podman/quadlet; bats -t --output /tmp --report-formatter junit test/system"
+                                            """
+                                        }
+                                    }
+                                }
+                            }
+                            stage('Upload System Test Results of rootful mode into Report Portal') {
+                                steps {
+                                    catchError(buildResult: 'SUCCESS', stageResult: 'SUCCESS'){
+                                        script {
+                                            if(!params.TEST_UPLOAD_TEST_RESULTS_TO_RP5) {
+                                                println 'Skip uploading test results into report portal.'
+                                            } else {
+                                                // The failure of uploading resutls is not effect on the whole of tests
+                                                attr_map = ["nvr":"${PKG_NVR}","version":"rhel${AGENT_LABEL}","arch":"${ARCH}","cgroup_type":"${CGROUP}", "user_mod":"rootful"]
+                                                utils.uploadTestResultsToRP5("podman_local_systemtest", "/tmp/report.xml", attr_map)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            stage("Run e2e test in rootful") {
+                                steps {
+				    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                            git branch: "${git_stream}", url: "${params.PODMAN_TEST_REPO}"
+                                            sh """
+                                            sudo -- sh -c "export QUADLET_BINARY=/usr/libexec/podman/quadlet; export PATH=$PATH:/$WORKSPACE/hack; export PODMAN_REMOTE_BINARY=`which podman-remote`; export NETWORK_BACKEND=netavark; export PODMAN_BINARY=`which podman`; make install.tools; make ginkgo"
+                                            """
+                                        }
+                                    }
+                                }
+                            }
+                            stage('Run CVE Tests in rootless') {
+                                steps {
+				    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                            git branch: "${git_stream}", url: "${params.CVE_TEST_REPO}"
+                                            sh """
+                                               bats -t cve-podman.bats
+                                               rm -f /tmp/*-root.log /tmp/poc /tmp/Dockerfile
+                                            """
+                                        }
+                                    }
+                                }
+                            }
+                            stage('Run CVE Tests in rootful') {
+                                steps {
+				    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                            git branch: "${git_stream}", url: "${params.CVE_TEST_REPO}"
+                                            sh """
+                                                sudo bats -t cve-podman.bats
+                                                sudo rm -f /tmp/*-root.log /tmp/poc /tmp/Dockerfile
+                                            """
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        post {
+                            success {
+                                //return the vm to beaker
+                                script {
+                                    sh "sudo return2beaker.sh"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            script {
+                // send test result email
+                println 'stage_results: ' + stage_results
+                if(!stage_results.isEmpty() && stage_results.findAll {it > 0}) {
+                    currentBuild.result = 'FAILURE'
+                } else {
+                    currentBuild.result = 'SUCCESS'
+                }
+
+                utils.sendTestReportEmails(
+                    package_name,
+                    PKG_NVR,
+                    "",
+                    "",
+                    qe_contacts
+                )
+            }
+        }
+        cleanup {
+            script {
+                // clean up workspace and installed packages
+                utils.tearDown()
+                println "slave_list: " + slave_list
+                operate_slave.removeSlave(slave_list)
+            }
+        }
+    }
+    options {
+        timestamps()
+        timeout(time: job_timeout, unit: 'MINUTES')
+    }
+}

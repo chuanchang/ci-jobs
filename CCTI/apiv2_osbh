@@ -1,0 +1,187 @@
+@Library('ci-shared-library@master') _
+
+package_name = 'podman'
+test_arch = "x86_64"
+package_nvr = ""
+slave_name_prefix = ""
+slave_list = []
+job_timeout = 240
+qe_contacts = 'foo@bar.com'
+// Store tests return value for every stage
+stage_results = []
+
+nvr = umb.getPackageNVR()
+agent_label = utils.setAgentLabel(nvr)
+time_str = utils.getTimeString()
+git_stream = "rhel-" + agent_label
+
+
+pipeline {
+    parameters {
+        choice(name: 'CGROUP_FILTER', choices: ['all', 'cgroupv1', 'cgroupv2'], description: 'Run on specific cgroup platform')
+        string(name: 'MULTIARCH_REPO',
+               defaultValue: 'https://foobar.com/atomic-qe/ci/multiarch.git',
+               description: 'The git repository of multiarch testing')
+    }
+    agent { label 'agent-label-generator-podman' }
+    stages {
+        stage('Prepare work') {
+            steps {
+                script {
+                    git branch: 'master', url: params.MULTIARCH_REPO
+                }
+            }
+        }
+        stage('Request VM from Beaker and Add Slave to Jenkins') {
+            parallel {
+                stage('Provision VM with cgroupv1 Enabled') {
+                    steps {
+                        script {
+                            slave_name_prefix = 'RHEL-' + agent_label + '-' + test_arch + '-' + time_str
+                            slave_cgroupv1 = slave_name_prefix + '-cgroupv1'
+                            operate_slave.getSlave(slave_cgroupv1,time_str,nvr,test_arch,'cgroupv1')
+                            slave_list.add(slave_cgroupv1)
+                        }
+                    }
+                }
+                stage('Provision VM with cgroupv2 Enabled') {
+                    steps {
+                        script {
+                            slave_name_prefix = 'RHEL-' + agent_label + '-' + test_arch + '-' + time_str
+                            slave_cgroupv2 = slave_name_prefix + '-cgroupv2'
+                            operate_slave.getSlave(slave_cgroupv2,time_str,nvr,test_arch,'cgroupv2')
+                            slave_list.add(slave_cgroupv2)
+                        }
+                    }
+                }
+            }
+        }
+        stage("Run Tests") {
+            matrix {
+                agent {
+                    label "${slave_name_prefix}-${CGROUP}"
+                }
+                when { anyOf {
+                    expression { params.CGROUP_FILTER == 'all' }
+                    expression { params.CGROUP_FILTER == env.CGROUP }
+                } }
+                axes {
+                    axis {
+                        name 'CGROUP'
+                        values 'cgroupv1'
+                    }
+                }
+                stages {
+                    stage('Setting up Test Environment and Running tests') {
+                        stages {
+                            stage('Preparation of Test Environment for Testing') {
+                                steps {
+                                    sh 'printenv | sort'
+                                    sh 'grep cgroup /proc/mounts'
+                                    script {
+                                        utils.installPackagesForRHEL9(nvr,'/tmp/rpms',test_arch)
+                                        package_nvr = utils.getInstalledPackageNVR(package_name)
+                                    }
+                                }
+                            }
+                            stage('Run APIv2 Tests') {
+                                steps {
+                                    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                          def rc_s1 = sh(script: """
+                                                set +e
+                                                rpm -ivh /tmp/rpms/podman*src.rpm
+                                                major_ver=\$(bash -c "podman --version | cut -d ' ' -f 3 | cut -d . -f 1,2")
+                                                rc=0
+
+                                                cd ~/rpmbuild/SOURCES
+                                                tar -xvzf *\$major_ver*.tar.gz --directory /tmp/rpms
+
+                                                cd /tmp/rpms/*podman*/test/apiv2
+                                                testfiles=\$(ls | grep -o '[0-9][0-9]')
+                                                for testfile in \$testfiles; do
+                                                    if [ "\$testfile" == "00" ]; then
+                                                        continue
+                                                    fi
+                                                    PODMAN=/usr/bin/podman PODMAN_SERVICE_PORT=8085 ./test-apiv2 \$testfile
+                                                    rc_cmd=\$?
+                                                    echo \$testfile has \$rc_cmd failed TCs
+                                                    if [ "\$rc_cmd" != "0" ]; then
+                                                        rc=1
+                                                    fi
+                                                done
+                                                exit \$rc
+                                                """, returnStatus: true)
+                                            stage_results.add(rc_s1)
+                                            sh "exit ${rc_s1}"
+                                        }
+                                    }
+                                }
+                            }
+ 
+                            stage('Run oci-seccomp-bpf-hook tests') {
+                                steps {
+                                    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE'){
+                                        script {
+                                          def rc_s2 = sh(script: """
+                                                uname -r
+                                                rpm -q oci-seccomp-bpf-hook
+                                                sudo yum install -y kernel-devel
+                                                git clone https://github.com/containers/oci-seccomp-bpf-hook.git /tmp/rpms/oci-seccomp-bpf-hook
+                                                cd /tmp/rpms/oci-seccomp-bpf-hook/test
+                                                sudo bash test_runner.sh
+                                            """, returnStatus: true)
+                                            stage_results.add(rc_s2)
+                                            sh "exit ${rc_s2}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        post {
+                            success {
+                                //return the vm to beaker
+                                script {
+                                    sh "sudo return2beaker.sh"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            script {
+                // send test result email
+                println 'stage_results: ' + stage_results
+                if(!stage_results.isEmpty() && stage_results.findAll {it > 0}) {
+                    currentBuild.result = 'FAILURE'
+                } else {
+                    currentBuild.result = 'SUCCESS'
+                }
+
+                utils.sendTestReportEmails(
+                    package_name,
+                    package_nvr,
+                    '',
+                    '',
+                    qe_contacts
+                )
+            }
+        }
+        cleanup {
+            script {
+                // clean up workspace and installed packages
+                utils.tearDown()
+                println "slave_list: " + slave_list
+                operate_slave.removeSlave(slave_list)
+            }
+        }
+    }
+    options {
+        timestamps()
+        timeout(time: job_timeout, unit: 'MINUTES')
+    }
+}
